@@ -1,0 +1,10 @@
+# Build output (STM32CubeIDE regenerates these)
+Debug/
+Release/
+
+# Local backups
+*.bak
+
+# IDE local state
+.settings/language.settings.xml
+*.launch
