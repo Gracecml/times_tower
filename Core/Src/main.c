@@ -21,37 +21,74 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-//#include "liquidcrystal_i2c.h"
-#include "string.h"
-
+#include <stdbool.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-//I2C_HandleTypeDef hi2c1;
-//I2C_HandleTypeDef hi2c2;
+
+typedef enum
+{
+  STATE_STANDBY = 0,   /* sphere at top, all LEDs off, waiting for trigger     */
+  STATE_DOWN,          /* LEDs on, sphere travelling down                      */
+  STATE_BLINK,         /* sphere at bottom, LEDs blinking for 15 s             */
+  STATE_UP,            /* LEDs on, sphere travelling up                        */
+  STATE_FAULT          /* a move took too long: motor off, LEDs flash fast     */
+} TowerState;
+
+typedef enum
+{
+  MOTOR_STOP = 0,
+  MOTOR_UP,
+  MOTOR_DOWN
+} MotorDir;
 
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-//#define VOLUME (uint8_t) 20 // volume
-//#define cheekLED_duty_cycle  360
-//#define snowLED_duty_cycle  470
-#define duty_cycle_step 50
 
-#define top 3
-#define middle 2
-#define bottom 1
+/* ---------------- Pin map ---------------------------------------------------
+ * H-bridge:
+ *   UP   : PA2 fully on + PA1 PWM (TIM2_CH2)
+ *   DOWN : PA3 fully on + PA0 PWM (TIM2_CH1)
+ * If the sphere moves the wrong way, swap the UP/DOWN pin pairs below.
+ */
+#define UP_FULL_PORT        GPIOA
+#define UP_FULL_PIN         GPIO_PIN_2
+#define UP_PWM_CCR          (TIM2->CCR2)      /* PA1 */
 
-#define state_standby 0
-#define state_down 1
-#define state_blink 2
-#define state_up 3
+#define DOWN_FULL_PORT      GPIOA
+#define DOWN_FULL_PIN       GPIO_PIN_3
+#define DOWN_PWM_CCR        (TIM2->CCR1)      /* PA0 */
 
+#define LED_PORT            GPIOA
+#define LED_SPHERE_PIN      GPIO_PIN_10
+#define LED_SIGN_PIN        GPIO_PIN_11
 
-//#define max_duty_cycle_body 719
-//#define max_duty_cycle_arm 719
+#define SW_PORT             GPIOB
+#define SW_TOP_PIN          GPIO_PIN_4        /* active low, internal pull-up */
+#define SW_BOTTOM_PIN       GPIO_PIN_5        /* active low, internal pull-up */
+#define SW_TRIGGER_PIN      GPIO_PIN_3        /* EXTI3, falling edge          */
+
+#define DEBUG_LED_PORT      GPIOA
+#define DEBUG_LED_PIN       GPIO_PIN_9        /* toggles on every accepted trigger */
+
+/* ---------------- Tuning ---------------------------------------------------- */
+#define PWM_PERIOD          7199u             /* TIM2 ARR: 72 MHz / 7200 = 10 kHz */
+#define MOTOR_DUTY_UP       PWM_PERIOD        /* 0..PWM_PERIOD (PWM_PERIOD = 100%) */
+#define MOTOR_DUTY_DOWN     PWM_PERIOD        /* lower these to slow the sphere    */
+
+#define MOTOR_DEADTIME_MS   50u      /* all switches off before reversing        */
+#define MOTOR_TIMEOUT_MS    20000u   /* max time for one trip; set to ~1.5x the
+                                        measured travel time of your tower       */
+
+#define SW_DEBOUNCE_MS      20u      /* limit switch must be stable this long    */
+#define TRIGGER_LOCKOUT_MS  200u     /* ignore trigger edges closer than this    */
+
+#define BLINK_DURATION_MS   15000u   /* blink phase at the bottom                */
+#define BLINK_TOGGLE_MS     500u     /* 500 ms on / 500 ms off = 1 s blink cycle */
+#define FAULT_TOGGLE_MS     100u     /* fast flash in fault state                */
 
 /* USER CODE END PD */
 
@@ -68,6 +105,17 @@ UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
 
+/* Shared with interrupts -> volatile */
+static volatile bool sw_top_pressed    = false;  /* debounced, updated every 1 ms */
+static volatile bool sw_bottom_pressed = false;  /* debounced, updated every 1 ms */
+static volatile bool trigger_request   = false;  /* set by EXTI3, cleared by main */
+
+/* Main loop only */
+static TowerState state = STATE_STANDBY;
+static MotorDir   motor_dir = MOTOR_STOP;
+static uint32_t   state_start_ms;   /* when the current state was entered */
+static uint32_t   last_toggle_ms;   /* last LED toggle in blink / fault   */
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -77,124 +125,44 @@ static void MX_TIM2_Init(void);
 static void MX_USART1_UART_Init(void);
 static void MX_TIM1_Init(void);
 /* USER CODE BEGIN PFP */
-
-void Check_Sphere_Position(void);
-
-
-uint16_t a=0;
-uint16_t b=0;
-uint16_t c=0;
-
-uint8_t position = 2;
-uint8_t state = state_standby;
-
-uint8_t elapsed_500ms = 0;
-uint8_t sphere_at_top = 0; //boolean: 1 = ture; 0 = false;
-uint8_t sphere_at_bottom = 0; //boolean: 1 = ture; 0 = false;
-uint8_t sphere_at_middle = 0; //boolean: 1 = ture; 0 = false;
-
-uint8_t top_counter = 0, bottom_counter = 0;  // To de-bounce the busy signal
-uint8_t s_counter = 0;  // To de-bounce the busy signal
-
-
-uint8_t go_up = 0, go_down = 0; //boolean: 1 = ture; 0 = false;
-uint8_t LED_on = 0, blink = 0;  //boolean: 1 = ture; 0 = false;
-
-uint8_t routine_start = 0; //boolean: 1 = ture; 0 = false;
-
-uint16_t duty_cycle_up = 0;
-uint16_t duty_cycle_down = 0;
-
-
-
-
-uint8_t counter_15s =0;
-uint32_t start_time, time_elapsed, timestamp ;
-
-//uint8_t current_cue, cue_max;
-
-
-
-
+static void Motor_Stop(void);
+static void Motor_Set(MotorDir dir);
+static void LEDs_Set(bool on);
+static void LEDs_Toggle(void);
+static void Enter_State(TowerState new_state);
+static void Debounce_Switches_1ms(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-/*
-void jq_setVolume(uint8_t volume) {
-    if(volume > 30) volume = 30; // Cap at max volume
 
-    uint8_t cmdFrame[5] = {0x7E, 0x03, 0x06, volume, 0x0EF};
-
-    // Send cmdFrame over UART...
-    HAL_UART_Transmit(&huart1, cmdFrame, 5, 100);
-}
-*/
-
+/* TIM1 update interrupt: every 1 ms */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   if (htim->Instance == TIM1)
   {
-    /* Runs every 1 ms */
-	  static uint32_t ms = 0;
-	  if (++ms >= 500)
-	  {
-		  ms = 0;
-		  //HAL_GPIO_TogglePin (GPIOA,  GPIO_PIN_9);
-		  elapsed_500ms = 1;
-
-	  }
-
-	 // Check_Sphere_Position();
-
+    Debounce_Switches_1ms();
   }
 }
 
-
-
+/* Trigger button on PB3 (falling edge) */
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
-	static uint32_t last_interrupt_time = 0;
-	uint32_t interrupt_time = HAL_GetTick();
+  static uint32_t last_edge_ms = 0;
 
-	    // Check if this is the correct pin
-	    if (GPIO_Pin == GPIO_PIN_3)
-	    {
-	        // If interrupts come faster than 100ms, assume it's a bounce
-	        if (interrupt_time - last_interrupt_time > 100)
-	        {
-	        	HAL_GPIO_TogglePin (GPIOA,  GPIO_PIN_9);
+  if (GPIO_Pin == SW_TRIGGER_PIN)
+  {
+    uint32_t now = HAL_GetTick();
 
-	        	if (state == state_standby)
-
-	        	{  state = state_down;
-
-	        	}
-
-	        	/*
-	        	LED_on = 1;
-	        	routine_start = 1;
-
-	        	if (sphere_at_top == 1)
-	        	{
-	        		go_down = 1;
-	        	}
-	        	else if  ((sphere_at_middle == 1 )|(sphere_at_bottom == 1))
-				{
-	        		go_up = 1;
-
-	        	}
-
-            */
-	       	}
-
-
-
-	        last_interrupt_time = interrupt_time;
-
-	    }
-
-	}
+    /* Only the first edge of a press counts; bounces restart the lockout */
+    if ((now - last_edge_ms) > TRIGGER_LOCKOUT_MS)
+    {
+      trigger_request = true;     /* main loop decides whether to act on it */
+      HAL_GPIO_TogglePin(DEBUG_LED_PORT, DEBUG_LED_PIN);
+    }
+    last_edge_ms = now;
+  }
+}
 
 /* USER CODE END 0 */
 
@@ -206,13 +174,6 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-
-    /*
-	uint16_t AD_RES=0;
-	uint8_t MSG[35] = {'\0'};
-	  uint8_t X = 0;
-	  char string1[10], string2[10]= "no: ";
-   */
 
   /* USER CODE END 1 */
 
@@ -240,28 +201,22 @@ int main(void)
   MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
 
-  // start PWM
+  /* Motor off before the PWM outputs are enabled */
+  Motor_Stop();
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
 
-  // start timer1
+  /* Seed the debounced switch states with the current readings,
+     then let the 1 ms TIM1 interrupt keep them up to date */
+  sw_top_pressed    = (HAL_GPIO_ReadPin(SW_PORT, SW_TOP_PIN)    == GPIO_PIN_RESET);
+  sw_bottom_pressed = (HAL_GPIO_ReadPin(SW_PORT, SW_BOTTOM_PIN) == GPIO_PIN_RESET);
   HAL_TIM_Base_Start_IT(&htim1);
 
-  //HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
-  //HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
-  //HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_4);
+  /* Ignore anything the trigger did during power-up */
+  trigger_request = false;
 
-
-
-
-
-  duty_cycle_up = 0;
-  duty_cycle_down = 0;
-  TIM2->CCR2 = duty_cycle_down;
-  TIM2->CCR1 = duty_cycle_up;
-
-
-
+  /* Power-up: if the sphere isn't at the top, bring it home (lights on) */
+  Enter_State(sw_top_pressed ? STATE_STANDBY : STATE_UP);
 
   /* USER CODE END 2 */
 
@@ -269,123 +224,78 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    uint32_t now = HAL_GetTick();
 
+    /* Take (and clear) any trigger press. Presses that arrive while a
+       cycle is running are simply dropped. */
+    __disable_irq();
+    bool trigger = trigger_request;
+    trigger_request = false;
+    __enable_irq();
 
     switch (state)
     {
-    		case state_standby:
-    			HAL_GPIO_WritePin(GPIOA, GPIO_PIN_10, GPIO_PIN_RESET);
-    			HAL_GPIO_WritePin(GPIOA, GPIO_PIN_11, GPIO_PIN_RESET);
+      case STATE_STANDBY:
+        if (!sw_top_pressed)
+        {
+          /* Sphere has slipped off the top switch: bring it back */
+          Enter_State(STATE_UP);
+        }
+        else if (trigger)
+        {
+          Enter_State(STATE_DOWN);
+        }
+        break;
 
-    			Check_Sphere_Position();
-    			if (position != top)
-    			{	 duty_cycle_up = 5000;
-    				HAL_GPIO_WritePin(GPIOA, GPIO_PIN_3, GPIO_PIN_SET);\
-    			}
-    			else
-    			{	duty_cycle_up = 0;
-    				HAL_GPIO_WritePin(GPIOA, GPIO_PIN_3, GPIO_PIN_RESET);
-    			}
-    			HAL_GPIO_WritePin(GPIOA, GPIO_PIN_2, GPIO_PIN_RESET);
+      case STATE_DOWN:
+        if (sw_bottom_pressed)
+        {
+          Enter_State(STATE_BLINK);
+        }
+        else if ((now - state_start_ms) > MOTOR_TIMEOUT_MS)
+        {
+          Enter_State(STATE_FAULT);   /* bottom switch never closed */
+        }
+        break;
 
+      case STATE_BLINK:
+        if ((now - state_start_ms) >= BLINK_DURATION_MS)
+        {
+          Enter_State(STATE_UP);
+        }
+        else if ((now - last_toggle_ms) >= BLINK_TOGGLE_MS)
+        {
+          last_toggle_ms += BLINK_TOGGLE_MS;
+          LEDs_Toggle();
+        }
+        break;
 
-    			duty_cycle_down = 0;
+      case STATE_UP:
+        if (sw_top_pressed)
+        {
+          Enter_State(STATE_STANDBY);
+        }
+        else if ((now - state_start_ms) > MOTOR_TIMEOUT_MS)
+        {
+          Enter_State(STATE_FAULT);   /* top switch never closed */
+        }
+        break;
 
-
-
-
-    			break;
-
-    		case state_down:
-    		    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_10, GPIO_PIN_SET);
-            	HAL_GPIO_WritePin(GPIOA, GPIO_PIN_11, GPIO_PIN_SET);
-            	duty_cycle_up = 0;
-            	duty_cycle_down = 5000;
-            	HAL_GPIO_WritePin(GPIOA, GPIO_PIN_3, GPIO_PIN_RESET);
-            	HAL_GPIO_WritePin(GPIOA, GPIO_PIN_2, GPIO_PIN_SET);
-
-
-            	Check_Sphere_Position();
-            	if (position == bottom)
-            	{ 	   duty_cycle_down = 0;
-            			state = blink;
-            	       start_time = HAL_GetTick();
-            	       counter_15s = 0;
-            	}
-
-
-    		    break;
-
-    		case state_blink:
-
-    		       duty_cycle_up = 0;
-    		       duty_cycle_down = 0;
-    		       HAL_GPIO_WritePin(GPIOA, GPIO_PIN_3, GPIO_PIN_RESET);
-    		                   	HAL_GPIO_WritePin(GPIOA, GPIO_PIN_2, GPIO_PIN_RESET);
-
-    		       timestamp = HAL_GetTick();
-    		       time_elapsed = timestamp -start_time;
-
-    		       if (time_elapsed >= 500)
-    		       {
-    		    	   HAL_GPIO_TogglePin (GPIOA,  GPIO_PIN_10);
-    		    	   HAL_GPIO_TogglePin (GPIOA,  GPIO_PIN_11);
-    		    	   time_elapsed = 0;
-    		    	   start_time = timestamp;
-    		    	   counter_15s ++;
-
-    		    	   if (counter_15s >= 30)
-    		    	   {
-    		    		   state = state_up;
-    		    		   counter_15s = 0;
-
-    		    	   }
-
-
-    		       }
-
-
-
-
-    		    		    break;
-
-    		case state_up:
-    		    		    duty_cycle_up = 5000;
-    		    		    duty_cycle_down = 0;
-    		    		    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_3, GPIO_PIN_SET);
-    		    		        		                   	HAL_GPIO_WritePin(GPIOA, GPIO_PIN_2, GPIO_PIN_RESET);
-
-
-    		    		    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_10, GPIO_PIN_SET);
-    		            	HAL_GPIO_WritePin(GPIOA, GPIO_PIN_11, GPIO_PIN_SET);
-
-    		            	Check_Sphere_Position();
-    		            	            	if (position == top)
-    		            	            	{ 	   duty_cycle_up = 0;
-    		            	            			state = state_standby;
-
-    		            	            	}
-
-    		    		    break;
-
-
-
-
-     }
-
-
-
-
-
-
-	  TIM2->CCR2 = duty_cycle_down; // body motor
-      TIM2->CCR1 = duty_cycle_up; // arm motor
-      //HAL_Delay(1);
-
-	  a++;
-
-
-	  //HAL_Delay(100);
+      case STATE_FAULT:
+      default:
+        /* Motor stays off. Flash the LEDs fast so the fault is visible.
+           Pressing the trigger tries to bring the sphere home again. */
+        if (trigger)
+        {
+          Enter_State(STATE_UP);
+        }
+        else if ((now - last_toggle_ms) >= FAULT_TOGGLE_MS)
+        {
+          last_toggle_ms += FAULT_TOGGLE_MS;
+          LEDs_Toggle();
+        }
+        break;
+    }
 
     /* USER CODE END WHILE */
 
@@ -501,7 +411,7 @@ static void MX_TIM2_Init(void)
   htim2.Instance = TIM2;
   htim2.Init.Prescaler = 0;
   htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 719;
+  htim2.Init.Period = 7199;
   htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
@@ -642,50 +552,160 @@ static void MX_GPIO_Init(void)
 
 /* USER CODE BEGIN 4 */
 
-void Check_Sphere_Position (void)
+/* ---------------- Motor -----------------------------------------------------*/
+
+static uint32_t motor_stop_ms;   /* when the bridge was last switched off */
+
+/* Switch every H-bridge input off. */
+static void Motor_Stop(void)
 {
-	 // check sphere position
+  /* PWM channels first. CCR is preloaded, so force an update event to
+     make the new value (0) take effect now, not at the end of the period. */
+  UP_PWM_CCR   = 0;
+  DOWN_PWM_CCR = 0;
+  TIM2->EGR = TIM_EGR_UG;
 
-	      if (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4) == GPIO_PIN_RESET)
-	      { 	  //if top switch is pressed
-	          top_counter ++; // To de-bounce the busy signal
-	          bottom_counter = 0;
-	          if (top_counter >= 10)
-	    	  {  position = top;
-	    	     //sphere_at_bottom = 0;
-	    	     //sphere_at_middle = 0;
+  HAL_GPIO_WritePin(UP_FULL_PORT,   UP_FULL_PIN,   GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(DOWN_FULL_PORT, DOWN_FULL_PIN, GPIO_PIN_RESET);
 
-	        	 top_counter = 0;
-	        	 b++;
-	    	   }
-		    }
-
-
-		  else  if (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_5) == GPIO_PIN_RESET)
-	           { 	  //if bottom switch is pressed
-	                top_counter =0; // To de-bounce the busy signal
-	                bottom_counter ++;
-	                if (bottom_counter >= 10)
-	          	    {	  position = bottom;
-	          	     	  bottom_counter = 0;
-	          	     	  c++;
-	          	    }
-	      	    }
-	      else
-	      {   bottom_counter = 0;
-	          top_counter =0;
-	          position = middle;
-
-
-	      }
-
-
-
+  motor_dir = MOTOR_STOP;
+  motor_stop_ms = HAL_GetTick();
 }
 
+/* Drive the motor. Always goes through "all off" plus a dead time, so the
+   up-pair and the down-pair can never be on at the same time. */
+static void Motor_Set(MotorDir dir)
+{
+  if (dir == motor_dir)
+  {
+    return;
+  }
 
+  if (motor_dir != MOTOR_STOP)
+  {
+    Motor_Stop();
+  }
 
+  if (dir == MOTOR_STOP)
+  {
+    return;
+  }
 
+  /* Wait out whatever is left of the dead time */
+  uint32_t off_for = HAL_GetTick() - motor_stop_ms;
+  if (off_for < MOTOR_DEADTIME_MS)
+  {
+    HAL_Delay(MOTOR_DEADTIME_MS - off_for);
+  }
+
+  if (dir == MOTOR_UP)
+  {
+    HAL_GPIO_WritePin(UP_FULL_PORT, UP_FULL_PIN, GPIO_PIN_SET);
+    UP_PWM_CCR = MOTOR_DUTY_UP;
+  }
+  else
+  {
+    HAL_GPIO_WritePin(DOWN_FULL_PORT, DOWN_FULL_PIN, GPIO_PIN_SET);
+    DOWN_PWM_CCR = MOTOR_DUTY_DOWN;
+  }
+  motor_dir = dir;
+}
+
+/* ---------------- LEDs ------------------------------------------------------*/
+
+static void LEDs_Set(bool on)
+{
+  HAL_GPIO_WritePin(LED_PORT, LED_SPHERE_PIN | LED_SIGN_PIN,
+                    on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+static void LEDs_Toggle(void)
+{
+  HAL_GPIO_TogglePin(LED_PORT, LED_SPHERE_PIN | LED_SIGN_PIN);
+}
+
+/* ---------------- State machine ---------------------------------------------*/
+
+/* Does everything that happens once when a state starts. */
+static void Enter_State(TowerState new_state)
+{
+  state          = new_state;
+  state_start_ms = HAL_GetTick();
+  last_toggle_ms = state_start_ms;
+
+  switch (new_state)
+  {
+    case STATE_STANDBY:
+      Motor_Stop();
+      LEDs_Set(false);
+      break;
+
+    case STATE_DOWN:
+      LEDs_Set(true);
+      Motor_Set(MOTOR_DOWN);
+      break;
+
+    case STATE_BLINK:
+      Motor_Stop();
+      LEDs_Set(true);          /* blink starts from "on" */
+      break;
+
+    case STATE_UP:
+      LEDs_Set(true);
+      Motor_Set(MOTOR_UP);
+      break;
+
+    case STATE_FAULT:
+    default:
+      Motor_Stop();
+      LEDs_Set(true);
+      break;
+  }
+
+  /* Motor_Set may have waited out the dead time: restart the clock so the
+     timeout and blink timing begin when the motor actually starts */
+  state_start_ms = HAL_GetTick();
+  last_toggle_ms = state_start_ms;
+}
+
+/* ---------------- Limit switches --------------------------------------------*/
+
+/* Called from the TIM1 interrupt every 1 ms. A switch's debounced state only
+   changes after the raw reading has been different for SW_DEBOUNCE_MS in a row. */
+static void Debounce_Switches_1ms(void)
+{
+  static uint8_t top_count = 0;
+  static uint8_t bottom_count = 0;
+
+  bool top_raw    = (HAL_GPIO_ReadPin(SW_PORT, SW_TOP_PIN)    == GPIO_PIN_RESET);
+  bool bottom_raw = (HAL_GPIO_ReadPin(SW_PORT, SW_BOTTOM_PIN) == GPIO_PIN_RESET);
+
+  if (top_raw != sw_top_pressed)
+  {
+    if (++top_count >= SW_DEBOUNCE_MS)
+    {
+      sw_top_pressed = top_raw;
+      top_count = 0;
+    }
+  }
+  else
+  {
+    top_count = 0;
+  }
+
+  if (bottom_raw != sw_bottom_pressed)
+  {
+    if (++bottom_count >= SW_DEBOUNCE_MS)
+    {
+      sw_bottom_pressed = bottom_raw;
+      bottom_count = 0;
+    }
+  }
+  else
+  {
+    bottom_count = 0;
+  }
+}
 
 /* USER CODE END 4 */
 
